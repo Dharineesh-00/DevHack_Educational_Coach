@@ -35,3 +35,32 @@ class MetricsRepository(ABC):
             concept: DSA concept being tracked (e.g. ``"binary_search"``).
             score:   Mastery score (0–100 recommended, but not enforced here).
         """
+
+    @abstractmethod
+    async def record_misconception(
+        self,
+        user_id: str,
+        misconception_id: str,
+        confidence: float,
+        problem_id: str | None = None,
+    ) -> int:
+        """
+        Insert a misconception event and return prior events for the learner,
+        problem, and misconception.
+
+        When ``problem_id`` is supplied, recurrence is scoped to the exact
+        ``(user_id, problem_id, misconception_id)`` tuple. Calls without a
+        problem ID retain the legacy learner/misconception behavior.
+
+        ``problem_id`` is optional for compatibility with existing callers and
+        is persisted when the submission is associated with a catalog problem.
+        """
+
+    @abstractmethod
+    async def get_recent_attempts(
+        self,
+        user_id: str,
+        misconception_id: str,
+        limit: int = 5,
+    ) -> list[dict]:
+        """Return recent misconception events, newest first."""

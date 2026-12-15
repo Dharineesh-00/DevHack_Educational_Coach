@@ -1,4 +1,10 @@
+from dotenv import load_dotenv
+
+load_dotenv()
+
 import logging
+import os
+from typing import Literal
 
 from fastapi import FastAPI, HTTPException, status
 from fastapi.middleware.cors import CORSMiddleware
@@ -6,9 +12,12 @@ from pydantic import BaseModel, Field
 import httpx
 
 import orchestrator
-from services.llm_client import OpenRouterClient
+from db.sql_repo import SQLMetricsRepository
+from problems.catalog import get_problem_catalog
+from services import llm_provider
+from services.test_runner import ExecutionDetail, TestResults
 
-_llm = OpenRouterClient()  # shared singleton for /chat
+_metrics_repo = SQLMetricsRepository(os.getenv("ATLAS_METRICS_DB_PATH") or None)
 
 # ------------------------------------------------------------------
 # Logging — prints agent discussion to the uvicorn terminal.
@@ -43,6 +52,7 @@ app.add_middleware(
         "http://127.0.0.1:5173",
         "http://127.0.0.1:5175",
     ],
+    allow_origin_regex=r"https?://(localhost|127\.0\.0\.1|172\.\d+\.\d+\.\d+):\d+|https?://[\w-]+\.ngrok(-free)?\.app",
     allow_credentials=True,
     allow_methods=["*"],   # includes OPTIONS so preflight passes
     allow_headers=["*"],
@@ -71,6 +81,15 @@ class CodeRequest(BaseModel):
         min_length=1,
         description="Learner identifier used to track mastery progress.",
         examples=["user_42"],
+    )
+    problem_id: str = Field(
+        default="valid-parentheses",
+        description="Problem identifier slug (e.g. 'valid-parentheses' or 'valid_parentheses').",
+        examples=["valid-parentheses"],
+    )
+    eval_mode: str | None = Field(
+        default=None,
+        description="'multi' (Critic/Defender/Judge, default) or 'single' (single-prompt baseline).",
     )
 
 
@@ -102,10 +121,54 @@ class SubmitResponse(BaseModel):
     misconception: MisconceptionDetail
     trajectory: TrajectoryDetail
 
+    # Real deterministic test execution results
+    test_results: TestResults | None = None
+    execution: ExecutionDetail | None = None
+
+    # Evaluation metadata (latency / token cost)
+    metrics: dict | None = None
+
+
+class ProblemExample(BaseModel):
+    input: str
+    output: str
+    explanation: str | None = None
+
+
+class ProblemCatalogItem(BaseModel):
+    id: int
+    slug: str
+    title: str
+    category: str
+    concept: str
+    difficulty: Literal["Easy", "Medium", "Hard"]
+    description: str
+    constraints: list[str]
+    examples: list[ProblemExample]
+    starter_code: str
+    input_format: str | None = None
+    output_format: str | None = None
+    hints: list[str]
+
+
+class ProblemBankResponse(BaseModel):
+    problems: list[ProblemCatalogItem]
+
 
 # ---------------------------------------------------------------------------
 # Routes
 # ---------------------------------------------------------------------------
+
+@app.get(
+    "/problems",
+    response_model=ProblemBankResponse,
+    response_model_exclude_none=True,
+    summary="List all DSA problems",
+)
+async def list_problems() -> ProblemBankResponse:
+    """Return the complete student-facing DSA problem bank."""
+    return ProblemBankResponse(problems=get_problem_catalog())
+
 
 @app.post(
     "/submit",
@@ -115,21 +178,24 @@ class SubmitResponse(BaseModel):
 )
 async def submit_code(payload: CodeRequest) -> SubmitResponse:
     """
-    Good Cop / Bad Cop Interview Panel:
+    Deterministic Test Execution & Good Cop / Bad Cop Interview Panel:
 
-    1. **Execute** the code via Piston and capture stdout/stderr.
-    2. **Critic** (Harsh Staff Engineer) roasts the code quality / complexity.
-    3. **Defender** (Empathetic DevRel Coach) counters the Critic.
-    4. **Judge** (Lead Interviewer) synthesises a Socratic hint for the student.
+    1. **Execute** deterministic test harness via Piston.
+    2. **Compare** actual output with expected output.
+    3. **Critic** roasts the code based on test evidence.
+    4. **Defender** counters the Critic and highlights strengths.
+    5. **Judge** synthesises a Socratic hint for the student.
 
-    Returns ``agent_logs`` (the debate transcript) and ``tutor_response``
-    (the Judge's final message) for the frontend agent terminal.
+    Returns ``test_results``, ``agent_logs``, and ``tutor_response``.
     """
     try:
         result = await orchestrator.run(
             code=payload.code,
             language=payload.language,
             user_id=payload.user_id,
+            problem_id=payload.problem_id,
+            repo=_metrics_repo,
+            eval_mode=payload.eval_mode,
         )
     except httpx.TimeoutException:
         raise HTTPException(
@@ -165,7 +231,39 @@ async def submit_code(payload: CodeRequest) -> SubmitResponse:
             recurrence_count=result.recurrence_count,
             same_misconception_streak=result.same_misconception_streak,
         ),
+        test_results=result.test_results,
+        execution=result.test_results.execution if result.test_results else None,
+        metrics={
+            "eval_mode": result.eval_mode,
+            "llm_backend": result.llm_backend,
+            "total_latency_ms": result.total_latency_ms,
+            "llm_latency_ms_sum": result.llm_latency_ms,
+            "llm_calls": result.llm_calls,
+            "prompt_tokens": result.prompt_tokens,
+            "completion_tokens": result.completion_tokens,
+        },
     )
+
+
+@app.get("/health", summary="Report which LLM backend is configured")
+async def health() -> dict:
+    return {"status": "ok", "llm": llm_provider.get_llm().describe()}
+
+
+@app.get(
+    "/attempts/{user_id}/{misconception_id}",
+    response_model=list[dict],
+    summary="Get recent attempts for a misconception",
+)
+async def get_recent_attempts(user_id: str, misconception_id: str) -> list[dict]:
+    attempts = await _metrics_repo.get_recent_attempts(user_id, misconception_id)
+    logging.getLogger(__name__).info(
+        "[ATTEMPTS] user_id=%r misconception_id=%r returning=%r",
+        user_id,
+        misconception_id,
+        attempts,
+    )
+    return attempts
 
 
 # ---------------------------------------------------------------------------
@@ -177,6 +275,15 @@ You are a helpful Socratic DSA (Data Structures & Algorithms) tutor.
 Guide the student with probing questions rather than giving away answers.
 Be concise, encouraging, and technically accurate.
 """
+
+
+def _offline_tutor_reply() -> str:
+    return (
+        "Start with a tiny example and ask what must remain true after each step. "
+        "What information does your algorithm need to remember, and when is it "
+        "safe to discard it? Use that invariant to choose the next data-structure "
+        "operation, then test an edge case such as an empty input or a single item."
+    )
 
 
 class ChatMessage(BaseModel):
@@ -199,33 +306,19 @@ class ChatResponse(BaseModel):
     "/chat",
     response_model=ChatResponse,
     status_code=status.HTTP_200_OK,
-    summary="Chat with the DSA Tutor (OpenRouter / claude-3-haiku)",
+    summary="Chat with the DSA Tutor",
 )
 async def chat(payload: ChatRequest) -> ChatResponse:
     """
     Send a conversation history and receive the tutor's next reply.
-    Uses anthropic/claude-3-haiku via OpenRouter with automatic
-    fallback to free models if the primary is unavailable.
+    Uses the configured LLM_PROVIDER; falls back to a canned Socratic reply when offline.
     """
     messages = [{"role": "system", "content": _CHAT_SYSTEM}] + [
         {"role": m.role, "content": m.content} for m in payload.messages
     ]
     try:
-        reply = await _llm.chat(messages, options={"max_tokens": 512})
-    except httpx.TimeoutException:
-        raise HTTPException(
-            status_code=status.HTTP_504_GATEWAY_TIMEOUT,
-            detail="OpenRouter request timed out. Please try again.",
-        )
-    except httpx.HTTPStatusError as exc:
-        raise HTTPException(
-            status_code=status.HTTP_502_BAD_GATEWAY,
-            detail=f"OpenRouter error: HTTP {exc.response.status_code}",
-        )
-    except Exception as exc:
-        raise HTTPException(
-            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail=f"Chat service error: {exc}",
-        )
-    return ChatResponse(reply=reply)
- 
+        reply = await llm_provider.get_llm().chat(messages, options={"max_tokens": 512})
+    except Exception as exc:  # provider unreachable, bad key, offline mode, rate limit
+        logging.getLogger(__name__).warning("[chat] LLM unavailable, offline reply: %s", exc)
+        return ChatResponse(reply=_offline_tutor_reply())
+    return ChatResponse(reply=reply or _offline_tutor_reply())

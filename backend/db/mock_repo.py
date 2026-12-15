@@ -12,6 +12,8 @@ the ``repo`` argument passed to :func:`orchestrator.run`.
 from __future__ import annotations
 
 import logging
+from collections import defaultdict
+from datetime import datetime, timezone
 
 from db.base_repo import MetricsRepository
 
@@ -30,6 +32,10 @@ class MockMetricsRepository(MetricsRepository):
         result = await orchestrator.run(code, repo=repo)
     """
 
+    def __init__(self) -> None:
+        self._misconception_counts: dict[tuple[str, str, str], int] = defaultdict(int)
+        self._misconception_events: list[dict] = []
+
     async def update_user_mastery(
         self,
         user_id: str,
@@ -42,3 +48,49 @@ class MockMetricsRepository(MetricsRepository):
             concept,
             score,
         )
+
+    async def record_misconception(
+        self,
+        user_id: str,
+        misconception_id: str,
+        confidence: float,
+        problem_id: str | None = None,
+    ) -> int:
+        pair = (user_id, problem_id or "", misconception_id)
+        prior_count = self._misconception_counts[pair]
+        self._misconception_counts[pair] += 1
+        self._misconception_events.append(
+            {
+                "id": len(self._misconception_events) + 1,
+                "user_id": user_id,
+                "misconception_id": misconception_id,
+                "confidence": confidence,
+                "problem_id": problem_id,
+                "created_at": datetime.now(timezone.utc).isoformat(),
+            }
+        )
+        logger.info(
+            "[MockRepo] record_misconception | user_id=%r  misconception_id=%r  confidence=%f",
+            user_id,
+            misconception_id,
+            confidence,
+        )
+        return prior_count
+
+    async def get_recent_attempts(
+        self,
+        user_id: str,
+        misconception_id: str,
+        limit: int = 5,
+    ) -> list[dict]:
+        events = [
+            {
+                "id": event["id"],
+                "confidence": event["confidence"],
+                "created_at": event["created_at"],
+            }
+            for event in self._misconception_events
+            if event["user_id"] == user_id
+            and event["misconception_id"] == misconception_id
+        ]
+        return list(reversed(events))[:limit]
